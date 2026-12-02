@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { Game } from '../game/engine';
   import type { FinishStats, HudSnapshot } from '../game/types';
   import { formatTime } from '../game/util';
@@ -25,6 +26,7 @@
     fps: 60,
   };
 
+  let rootEl: HTMLDivElement;
   let canvasEl: HTMLCanvasElement;
   let game: Game | null = null;
 
@@ -36,6 +38,25 @@
 
   const screen = $derived(hud.paused ? 'paused' : hud.mode);
   const racing = $derived(screen === 'racing' || screen === 'countdown');
+  let previousScreen: string | null = null;
+
+  $effect(() => {
+    const current = screen;
+    const previous = previousScreen;
+    previousScreen = current;
+    if (previous === current || (current === 'finished' && !finishStats)) return;
+
+    void tick().then(() => {
+      if (!rootEl) return;
+      if (current === 'paused' || current === 'finished') {
+        rootEl.querySelector<HTMLElement>(`[data-overlay="${current}"] .primary`)?.focus();
+      } else if (previous === 'paused' || previous === 'finished') {
+        // Do not leave focus on a removed dialog button or on the HUD Pause
+        // button, whose native keyboard behavior is intentionally preserved.
+        rootEl.focus();
+      }
+    });
+  });
 
   $effect(() => {
     if (!canvasEl) return;
@@ -57,10 +78,10 @@
 
     g.init()
       .then(() => {
-        booted = true;
+        if (game === g) booted = true;
       })
       .catch((err: unknown) => {
-        loadError = err instanceof Error ? err.message : String(err);
+        if (game === g) loadError = err instanceof Error ? err.message : String(err);
       });
 
     return () => {
@@ -119,6 +140,26 @@
     e.preventDefault();
   }
 
+  function trapFocus(e: KeyboardEvent): void {
+    if (e.key !== 'Tab') return;
+    const dialog = e.currentTarget as HTMLElement;
+    const buttons = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+    const first = buttons[0];
+    const last = buttons[buttons.length - 1];
+    if (!first || !last) {
+      e.preventDefault();
+      dialog.focus();
+      return;
+    }
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
   const bestLabel = $derived(
     hud.bestRaceMs != null ? formatTime(hud.bestRaceMs) : 'NO RECORD YET'
   );
@@ -134,24 +175,28 @@
   }
 </script>
 
-<div class="game" class:touch={isTouch}>
-  <canvas bind:this={canvasEl} aria-label="SYNTHLINE game canvas"></canvas>
+<div class="game" class:touch={isTouch} bind:this={rootEl} tabindex={-1}>
+  <canvas bind:this={canvasEl} role="img" aria-label="SYNTHLINE race track">
+    SYNTHLINE needs a browser with Canvas 2D support.
+  </canvas>
 
   <!-- CRT overlay: scanlines + vignette -->
   <div class="crt" aria-hidden="true"></div>
 
   <!-- ————— Racing HUD ————— -->
   {#if racing || screen === 'paused' || screen === 'finished'}
-    <div class="hud">
+    <div class="hud" inert={screen === 'paused' || screen === 'finished'}>
       <div class="hud-topleft">
-        <button type="button"
-          class="icon-btn"
-          onclick={() => game?.pause()}
-          aria-label="Pause"
-          onpointerdown={preventCtx}
-        >
-          ❚❚
-        </button>
+        {#if screen !== 'finished'}
+          <button type="button"
+            class="icon-btn"
+            onclick={() => game?.pause()}
+            aria-label="Pause"
+            onpointerdown={preventCtx}
+          >
+            ❚❚
+          </button>
+        {/if}
         <div class="info">
           <span class="lap">LAP <b>{hud.lap}</b>/{hud.totalLaps}</span>
           <span class="mono">{formatTime(hud.lapTimeMs)}</span>
@@ -170,6 +215,11 @@
             class="boost-bar"
             class:active={hud.boosting}
             class:ready={hud.boostReady}
+            role="progressbar"
+            aria-label="Boost charge"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(hud.boostPct)}
           >
             <div class="fill" style={`width:${Math.min(100, hud.boostPct)}%`}></div>
           </div>
@@ -180,6 +230,10 @@
       {#if hud.toast}
         <div class="toast" role="status" aria-live="polite">{hud.toast}</div>
       {/if}
+
+      <div class="sr-only" aria-live="assertive" aria-atomic="true">
+        {hud.countdown !== null ? hud.countdown : hud.goFlash ? 'GO!' : ''}
+      </div>
 
       {#if hud.countdown !== null && hud.countdown > 0}
         {#key hud.countdown}
@@ -249,7 +303,9 @@
   {#if screen === 'menu'}
     <div class="overlay menu">
       {#if !booted}
-        <div class="loading">{loadError ? `FAILED TO LOAD — ${loadError}` : 'LOADING…'}</div>
+        <div class="loading" role={loadError ? 'alert' : 'status'}>
+          {loadError ? `FAILED TO LOAD — ${loadError}` : 'LOADING…'}
+        </div>
       {:else}
         <div class="logo">
           <h1>SYNTH<span>LINE</span></h1>
@@ -272,10 +328,10 @@
         </div>
 
         <div class="toggles">
-          <button type="button" class="btn small" class:off={!hud.musicOn} onclick={toggleMusic}>
+          <button type="button" class="btn small" class:off={!hud.musicOn} aria-pressed={hud.musicOn} onclick={toggleMusic}>
             MUSIC {hud.musicOn ? 'ON' : 'OFF'}
           </button>
-          <button type="button" class="btn small" class:off={!hud.sfxOn} onclick={toggleSfx}>
+          <button type="button" class="btn small" class:off={!hud.sfxOn} aria-pressed={hud.sfxOn} onclick={toggleSfx}>
             SFX {hud.sfxOn ? 'ON' : 'OFF'}
           </button>
         </div>
@@ -290,18 +346,26 @@
 
   <!-- ————— Paused ————— -->
   {#if screen === 'paused'}
-    <div class="overlay dim">
-      <h2 class="overlay-title">PAUSED</h2>
+    <div
+      class="overlay dim"
+      data-overlay="paused"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="pause-title"
+      tabindex={-1}
+      onkeydown={trapFocus}
+    >
+      <h2 class="overlay-title" id="pause-title">PAUSED</h2>
       <div class="stack">
         <button type="button" class="btn primary" onclick={resume}>RESUME</button>
         <button type="button" class="btn" onclick={startRace}>RESTART</button>
         <button type="button" class="btn" onclick={toMenu}>MENU</button>
       </div>
       <div class="toggles">
-        <button type="button" class="btn small" class:off={!hud.musicOn} onclick={toggleMusic}>
+        <button type="button" class="btn small" class:off={!hud.musicOn} aria-pressed={hud.musicOn} onclick={toggleMusic}>
           MUSIC {hud.musicOn ? 'ON' : 'OFF'}
         </button>
-        <button type="button" class="btn small" class:off={!hud.sfxOn} onclick={toggleSfx}>
+        <button type="button" class="btn small" class:off={!hud.sfxOn} aria-pressed={hud.sfxOn} onclick={toggleSfx}>
           SFX {hud.sfxOn ? 'ON' : 'OFF'}
         </button>
       </div>
@@ -310,12 +374,21 @@
 
   <!-- ————— Finished ————— -->
   {#if screen === 'finished' && finishStats}
-    <div class="overlay dim">
-      <h2 class="overlay-title">RACE COMPLETE</h2>
+    <div
+      class="overlay dim"
+      data-overlay="finished"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="finish-title"
+      tabindex={-1}
+      onkeydown={trapFocus}
+    >
+      <h2 class="overlay-title" id="finish-title">RACE COMPLETE</h2>
       {#if finishStats.isRecord}
         <div class="record">★ NEW RECORD ★</div>
       {/if}
       <table class="results mono">
+        <caption class="sr-only">Race results</caption>
         <tbody>
           {#each finishStats.lapTimesMs as t, i}
             <tr>
@@ -362,6 +435,10 @@
     background: #05010f;
     overflow: hidden;
     overscroll-behavior: none;
+  }
+
+  .game:focus {
+    outline: none;
   }
 
   .game {
@@ -457,6 +534,18 @@
 
   .mono {
     font-family: 'Share Tech Mono', ui-monospace, monospace;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   .dim {

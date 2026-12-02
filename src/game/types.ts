@@ -117,6 +117,8 @@ export interface GhostSample {
 export interface BestRecord {
   totalMs: number;
   lapMs: number[];
+  /** Fastest lap across all races, including races that did not set a total record. */
+  bestLapMs: number | null;
   ghost: GhostSample[];
 }
 

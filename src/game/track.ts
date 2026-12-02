@@ -119,6 +119,9 @@ export function buildTrack(): Track {
   addStraight(LEN.MEDIUM); // flat-out section
   addCurve(LEN.MEDIUM, CURVE.MEDIUM, HILL.LOW);
   addDownhillToEnd(150); // level out and return to the line
+  // Easing samples stop just short of a section's endpoint. Close the final
+  // segment explicitly so elevation is continuous when the circuit wraps.
+  segments[segments.length - 1].p2.world.y = segments[0].p1.world.y;
   // ————————————————————————————————————————————————————————————————
 
   const N = segments.length;
@@ -200,7 +203,7 @@ export function resetTraffic(track: Track): void {
       z,
       speed: CFG.maxSpeed * (CFG.trafficMinSpeed + rng() * (CFG.trafficMaxSpeed - CFG.trafficMinSpeed)),
       colorway: Math.floor(rng() * 5),
-      percent: 0,
+      percent: (z % CFG.segLen) / CFG.segLen,
       relPrev: 1,
     };
     track.cars.push(car);

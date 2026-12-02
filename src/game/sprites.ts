@@ -268,6 +268,7 @@ export function drawPlayerCar(
   braking: boolean,
   boosting: boolean,
   t: number,
+  reduceMotion = false,
 ): void {
   const h = w * 0.62;
   ctx.save();
@@ -276,7 +277,7 @@ export function drawPlayerCar(
 
   // Boost flames behind the car first (drawn below the body, flickering)
   if (boosting) {
-    const flicker = 0.7 + 0.3 * Math.sin(t * 43) * Math.cos(t * 31);
+    const flicker = reduceMotion ? 1 : 0.7 + 0.3 * Math.sin(t * 43) * Math.cos(t * 31);
     for (const side of [-1, 1]) {
       const fx = side * w * 0.17;
       const fy = -h * 0.04;
@@ -453,7 +454,10 @@ function makeBillboard(text: string, accent: string): HTMLCanvasElement {
 
 function makeBuilding(rng: () => number, windows: number, height: number): HTMLCanvasElement {
   const W = 340;
-  const { canvas, ctx } = mk(W, height);
+  const antennaPadding = 40;
+  const { canvas, ctx } = mk(W, height + antennaPadding);
+  // Reserve real canvas space for the antenna instead of drawing above y = 0.
+  ctx.translate(0, antennaPadding);
   const grad = ctx.createLinearGradient(0, 0, 0, height);
   grad.addColorStop(0, '#14102c');
   grad.addColorStop(1, '#0b0719');

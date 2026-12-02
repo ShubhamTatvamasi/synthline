@@ -6,8 +6,11 @@
 import { CFG, PLAYER_Z } from './config';
 import { AudioSys } from './audio';
 import { Input, type PolledInput, type VirtualKey } from './input';
+import { FixedStepper } from './loop';
 import { Renderer, type RenderState } from './render';
+import { loadBest, loadBestLap, loadOptions, saveBest, saveBestLap, saveOptions } from './storage';
 import { buildTrack, clearTraffic, findSegment, resetTraffic } from './track';
+import { playerAvoidanceSteer } from './traffic';
 import type {
   BestRecord,
   CarEntity,
@@ -25,54 +28,6 @@ export interface GameHooks {
   onFinish: (stats: FinishStats) => void;
 }
 
-const BEST_KEY = 'synthline:best:v1';
-const OPTS_KEY = 'synthline:opts:v1';
-
-function loadBest(): BestRecord | null {
-  try {
-    const raw = localStorage.getItem(BEST_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<BestRecord> | null;
-    if (typeof parsed?.totalMs !== 'number' || !Array.isArray(parsed.ghost)) return null;
-    return {
-      totalMs: parsed.totalMs,
-      lapMs: Array.isArray(parsed.lapMs) ? parsed.lapMs : [],
-      ghost: parsed.ghost,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function saveBest(best: BestRecord): void {
-  try {
-    localStorage.setItem(BEST_KEY, JSON.stringify(best));
-  } catch {
-    /* storage unavailable (private mode) — records just won't persist */
-  }
-}
-
-function loadOpts(): { music: boolean; sfx: boolean } {
-  try {
-    const raw = localStorage.getItem(OPTS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { music?: boolean; sfx?: boolean };
-      return { music: parsed.music !== false, sfx: parsed.sfx !== false };
-    }
-  } catch {
-    /* ignore */
-  }
-  return { music: true, sfx: true };
-}
-
-function saveOpts(opts: { music: boolean; sfx: boolean }): void {
-  try {
-    localStorage.setItem(OPTS_KEY, JSON.stringify(opts));
-  } catch {
-    /* ignore */
-  }
-}
-
 export class Game {
   private hooks: GameHooks;
   private renderer: Renderer;
@@ -82,6 +37,7 @@ export class Game {
 
   private raf: number | null = null;
   private lastTime = 0;
+  private stepper = new FixedStepper();
   private disposed = false;
   private ready = false;
 
@@ -117,6 +73,7 @@ export class Game {
 
   // ghost
   private best: BestRecord | null = loadBest();
+  private allTimeBestLap: number | null = loadBestLap() ?? this.best?.bestLapMs ?? null;
   private ghostRec: GhostSample[] = [];
   private ghostTimer = 0;
   private ghostPtr = 0;
@@ -154,7 +111,7 @@ export class Game {
     clearTraffic(this.track);
     this.position = 480 * CFG.segLen; // start the attract mode mid-track
 
-    const opts = loadOpts();
+    const opts = loadOptions();
     this.audio.musicOn = opts.music;
     this.audio.sfxOn = opts.sfx;
 
@@ -183,6 +140,7 @@ export class Game {
 
   async init(): Promise<void> {
     await this.renderer.init();
+    if (this.disposed) return;
     this.ready = true;
     this.lastTime = performance.now();
     this.raf = requestAnimationFrame(this.tick);
@@ -190,10 +148,12 @@ export class Game {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     if (this.raf !== null) cancelAnimationFrame(this.raf);
     this.input.detach();
     this.audio.dispose();
+    this.renderer.dispose();
     document.removeEventListener('visibilitychange', this.onVisibility);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('blur', this.onBlur);
@@ -228,7 +188,7 @@ export class Game {
     this.boostMeter = CFG.boostStart;
     this.boosting = false;
     this.boostGlow = 0;
-    this.ghostRec = [];
+    this.ghostRec = [{ t: 0, lap: 1, pos: PLAYER_Z, x: 0 }];
     this.ghostTimer = 0;
     this.ghostPtr = 0;
     this.ghost = null;
@@ -238,6 +198,7 @@ export class Game {
     this.invulnT = 0;
     this.suppressLap = false;
     this.toast = null;
+    this.stepper.reset();
     this.paused = false;
     this.mode = 'countdown';
     this.emitHud();
@@ -245,8 +206,10 @@ export class Game {
 
   toMenu(): void {
     this.audio.stopEngine();
+    this.audio.resume();
     this.mode = 'menu';
     this.paused = false;
+    this.stepper.reset();
     clearTraffic(this.track);
     this.speed = 0;
     this.ghost = null;
@@ -254,8 +217,9 @@ export class Game {
   }
 
   pause(): void {
-    if (this.paused) return;
+    if (this.paused || (this.mode !== 'racing' && this.mode !== 'countdown')) return;
     this.paused = true;
+    this.stepper.reset();
     this.input.clearVirtuals();
     this.audio.suspend();
     this.emitHud();
@@ -266,6 +230,7 @@ export class Game {
     this.paused = false;
     this.audio.resume();
     this.lastTime = performance.now();
+    this.stepper.reset();
     this.emitHud();
   }
 
@@ -279,19 +244,19 @@ export class Game {
 
   setMusic(on: boolean): void {
     this.audio.setMusic(on);
-    saveOpts({ music: on, sfx: this.audio.sfxOn });
+    saveOptions({ music: on, sfx: this.audio.sfxOn });
   }
 
   setSfx(on: boolean): void {
     this.audio.setSfx(on);
-    saveOpts({ music: this.audio.musicOn, sfx: on });
+    saveOptions({ music: this.audio.musicOn, sfx: on });
   }
 
   toggleMute(): void {
     const on = !(this.audio.musicOn || this.audio.sfxOn);
     this.audio.setMusic(on);
     this.audio.setSfx(on);
-    saveOpts({ music: on, sfx: on });
+    saveOptions({ music: on, sfx: on });
   }
 
   playUiClick(): void {
@@ -309,13 +274,20 @@ export class Game {
   private tick = (now: number): void => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.tick);
-    const dt = Math.min(0.05, Math.max(0, (now - this.lastTime) / 1000));
     const frameMs = now - this.lastTime;
     this.lastTime = now;
 
-    if (dt > 0) this.fps = this.fps * 0.92 + (1 / dt) * 0.08;
+    // Poll in every mode so gamepad confirm/pause also works in menus,
+    // during the countdown, and while paused.
+    const polled = this.input.poll();
+    this.lastInput = polled;
 
-    if (!this.paused) this.update(dt);
+    if (frameMs > 0 && frameMs < 1000) {
+      this.fps = this.fps * 0.92 + (1000 / frameMs) * 0.08;
+    }
+
+    if (this.paused) this.stepper.reset();
+    else this.stepper.advance(frameMs / 1000, (dt) => this.update(dt, polled));
     this.render();
 
     // Adaptive draw distance — keep it smooth on weak devices
@@ -336,10 +308,10 @@ export class Game {
   // Update
   // ————————————————————————————————————————————————————————————————
 
-  private update(dt: number): void {
+  private update(dt: number, polled: PolledInput): void {
     if (this.mode === 'menu') this.updateAttract(dt);
     else if (this.mode === 'countdown') this.updateCountdown(dt);
-    else if (this.mode === 'racing') this.updateRacing(dt);
+    else if (this.mode === 'racing') this.updateRacing(dt, polled);
     // 'finished' — world holds still
   }
 
@@ -382,10 +354,7 @@ export class Game {
     this.audio.engineUpdate(0.05 + (3 - this.countdownT) * 0.02, false, dt, true);
   }
 
-  private updateRacing(dt: number): void {
-    const polled: PolledInput = this.input.poll();
-    this.lastInput = polled;
-
+  private updateRacing(dt: number, polled: PolledInput): void {
     // Smooth steering for visuals & physics feel
     this.steer += (polled.steer - this.steer) * Math.min(1, dt * 14);
 
@@ -428,13 +397,31 @@ export class Game {
     this.speed = clamp(this.speed, 0, CFG.boostMaxSpeed);
 
     // — Advance + lap detection —
+    // Split this step at the start line. The crossing belongs to the lap just
+    // completed, not wholesale to the next one (or omitted at the finish).
+    const elapsedMs = dt * 1000;
+    const distance = this.speed * dt;
     const oldPos = this.position;
-    this.position = increase(this.position, this.speed * dt, this.track.length);
+    this.position = increase(this.position, distance, this.track.length);
     if (this.position < oldPos) {
-      // A collision can shove the car backwards across the line; that must not
-      // count as a completed lap.
+      const crossingMs = distance > 0
+        ? clamp((this.track.length - oldPos) / distance, 0, 1) * elapsedMs
+        : elapsedMs;
+      this.raceTime += crossingMs;
+      this.lapTime += crossingMs;
+
+      // A collision can shove the car backwards across the line; the immediate
+      // forward re-crossing must not count as another completed lap.
       if (this.suppressLap) this.suppressLap = false;
       else this.onLapCrossed();
+      if (this.mode === 'finished') return;
+
+      const remainingMs = elapsedMs - crossingMs;
+      this.raceTime += remainingMs;
+      this.lapTime += remainingMs;
+    } else {
+      this.raceTime += elapsedMs;
+      this.lapTime += elapsedMs;
     }
 
     this.playerY = this.interpolateRoadY();
@@ -443,11 +430,9 @@ export class Game {
     if (this.invulnT > 0) this.invulnT -= dt;
 
     // — Traffic —
-    this.updateTraffic(dt, playerSegment);
+    this.updateTraffic(dt);
 
     // — Timers —
-    this.raceTime += dt * 1000;
-    this.lapTime += dt * 1000;
     if (this.goFlash > 0) this.goFlash -= dt;
 
     // — Ghost record + playback —
@@ -468,8 +453,9 @@ export class Game {
     this.audio.engineUpdate(this.speed / CFG.maxSpeed, this.boosting, dt, false);
   }
 
-  private updateTraffic(dt: number, playerSegment: Segment): void {
+  private updateTraffic(dt: number): void {
     const track = this.track;
+    const playerSegment = findSegment(track, this.position + PLAYER_Z);
     const frameScale = dt * 60;
 
     for (const car of track.cars) {
@@ -499,7 +485,10 @@ export class Game {
         this.speed = Math.min(this.speed, car.speed * 0.82);
         const before = this.position;
         this.position = increase(car.z, -PLAYER_Z - 340, track.length);
-        if (this.position < before) this.suppressLap = true;
+        // Moving backwards without wrapping lowers z. A larger wrapped z means
+        // the collision shoved us backwards across the line, so ignore the
+        // immediate forward re-crossing rather than the next genuine lap.
+        if (this.position > before) this.suppressLap = true;
         this.shake = 1;
         this.invulnT = 0.9;
         this.boosting = false;
@@ -511,7 +500,7 @@ export class Game {
       // Near miss: the player just passed this car with room to spare
       if (!collided && car.relPrev > 0 && rel <= 0 && this.speed > car.speed) {
         const lateral = Math.abs(this.playerX - car.offset);
-        if (lateral < CFG.nearMissGap) {
+        if (lateral >= CFG.carCollisionGap && lateral < CFG.nearMissGap) {
           const before = this.boostMeter;
           this.boostMeter = Math.min(100, this.boostMeter + CFG.nearMissReward);
           if (before < 100) {
@@ -532,22 +521,21 @@ export class Game {
     const N = track.segments.length;
     const lookahead = 20;
     const carW = 0.32;
+    const relativeZ = wrapDelta(car.z, this.position + PLAYER_Z, track.length);
+    const avoidPlayer = playerAvoidanceSteer(
+      this.playerX,
+      car.offset,
+      relativeZ,
+      this.speed,
+      car.speed,
+    );
+    if (avoidPlayer !== 0) return avoidPlayer;
+
     const distAhead = (carSegment.index - playerSegment.index + N) % N;
     if (distAhead > this.drawDist) return 0;
 
     for (let i = 1; i < lookahead; i++) {
       const segment = track.segments[(carSegment.index + i) % N];
-      if (
-        segment === playerSegment &&
-        car.speed > this.speed &&
-        overlap(this.playerX, CFG.playerW * 2, car.offset, carW, 1.2)
-      ) {
-        let dir: number;
-        if (this.playerX > 0.5) dir = -1;
-        else if (this.playerX < -0.5) dir = 1;
-        else dir = car.offset > this.playerX ? 1 : -1;
-        return (dir * (1 / i) * (car.speed - this.speed)) / CFG.maxSpeed;
-      }
       for (const other of segment.cars) {
         if (other === car) continue;
         if (car.speed > other.speed && overlap(car.offset, carW, other.offset, 0.32, 1.2)) {
@@ -570,8 +558,7 @@ export class Game {
     if (this.lapTime < 3000) return; // ignore immediate re-triggers
 
     const lapMs = this.lapTime;
-    const bestEver =
-      this.best && this.best.lapMs.length > 0 ? Math.min(...this.best.lapMs) : null;
+    const bestEver = this.allTimeBestLap;
     const isRecordLap = bestEver !== null && lapMs < bestEver;
     const isSessionBest = this.bestLap === null || lapMs < this.bestLap;
 
@@ -579,6 +566,18 @@ export class Game {
     this.lastLap = lapMs;
     if (isSessionBest) this.bestLap = lapMs;
     this.lapTime = 0;
+
+    // A lap record is independent of the total-race record. Persist it now so
+    // a faster lap is not lost when this race is slower overall or restarted.
+    if (bestEver === null || lapMs < bestEver) {
+      this.allTimeBestLap = lapMs;
+      if (this.best) {
+        this.best = { ...this.best, bestLapMs: lapMs };
+        saveBest(this.best);
+      } else {
+        saveBestLap(lapMs);
+      }
+    }
 
     if (this.lap >= CFG.totalLaps) {
       this.finishRace();
@@ -612,15 +611,23 @@ export class Game {
     const isRecord = this.best === null || totalMs < this.best.totalMs;
     const previousBestMs = this.best?.totalMs ?? null;
 
+    const raceBestLapMs = this.lapTimes.length ? Math.min(...this.lapTimes) : this.lapTime;
     if (isRecord) {
-      this.best = { totalMs, lapMs: [...this.lapTimes], ghost: this.ghostRec };
+      // Finalize the replay at the exact crossing timestamp before serializing.
+      this.ghostRec.push({ t: totalMs, lap: this.lap, pos: PLAYER_Z, x: this.playerX });
+      this.best = {
+        totalMs,
+        lapMs: [...this.lapTimes],
+        bestLapMs: Math.min(raceBestLapMs, this.allTimeBestLap ?? Infinity),
+        ghost: [...this.ghostRec],
+      };
       saveBest(this.best);
     }
 
     const stats: FinishStats = {
       lapTimesMs: [...this.lapTimes],
       totalMs,
-      bestLapMs: this.lapTimes.length ? Math.min(...this.lapTimes) : this.lapTime,
+      bestLapMs: raceBestLapMs,
       isRecord,
       previousBestMs,
     };
@@ -646,8 +653,9 @@ export class Game {
     const b = ghostDef[Math.min(this.ghostPtr + 1, ghostDef.length - 1)];
     const span = Math.max(b.t - a.t, 1);
     const frac = clamp((this.raceTime - a.t) / span, 0, 1);
-    // Don't interpolate across the lap wrap point
-    const pos = b.pos < a.pos ? b.pos : lerp(a.pos, b.pos, frac);
+    // Follow the shortest signed track delta so the ghost glides through the
+    // start/finish wrap instead of teleporting to the next sample.
+    const pos = increase(a.pos, wrapDelta(b.pos, a.pos, this.track.length) * frac, this.track.length);
     this.ghost = { z: pos, x: lerp(a.x, b.x, frac) };
   }
 
@@ -689,8 +697,7 @@ export class Game {
     const now = performance.now();
     const finished = this.mode === 'finished';
     // Show the best lap this player has ever set, not just the current race.
-    const bestEverLap =
-      this.best && this.best.lapMs.length > 0 ? Math.min(...this.best.lapMs) : null;
+    const bestEverLap = this.allTimeBestLap;
     const bestLapMs =
       this.bestLap !== null && bestEverLap !== null
         ? Math.min(this.bestLap, bestEverLap)

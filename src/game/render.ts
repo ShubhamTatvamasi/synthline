@@ -51,6 +51,7 @@ export class Renderer {
   private H = 0;
   private dpr = 1;
   private reduceMotion = false;
+  private motionQuery: MediaQueryList | null = null;
 
   private sprites: SpriteBundle | null = null;
   private mountains: MountainLayer[] = [];
@@ -64,10 +65,16 @@ export class Renderer {
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('2D canvas context unavailable');
     this.ctx = ctx;
-    this.reduceMotion =
-      typeof window !== 'undefined' &&
-      !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    this.motionQuery = typeof window !== 'undefined'
+      ? window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null
+      : null;
+    this.reduceMotion = this.motionQuery?.matches ?? false;
+    this.motionQuery?.addEventListener('change', this.onMotionPreference);
   }
+
+  private onMotionPreference = (event: MediaQueryListEvent): void => {
+    this.reduceMotion = event.matches;
+  };
 
   /** Build all procedural assets. Call once, after fonts are ready. */
   async init(): Promise<void> {
@@ -88,10 +95,14 @@ export class Renderer {
     this.resize();
   }
 
+  dispose(): void {
+    this.motionQuery?.removeEventListener('change', this.onMotionPreference);
+  }
+
   resize(): void {
     const rect = this.canvas.getBoundingClientRect();
-    this.W = Math.max(320, Math.floor(rect.width));
-    this.H = Math.max(240, Math.floor(rect.height));
+    this.W = Math.max(1, Math.floor(rect.width));
+    this.H = Math.max(1, Math.floor(rect.height));
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
     this.canvas.width = Math.floor(this.W * this.dpr);
     this.canvas.height = Math.floor(this.H * this.dpr);
@@ -116,7 +127,7 @@ export class Renderer {
     if (!this.sprites || !this.sun) return;
 
     ctx.save();
-    const shake = this.reduceMotion ? s.shake * 0.2 : s.shake;
+    const shake = this.reduceMotion ? 0 : s.shake;
     if (shake > 0.01) {
       ctx.translate(
         (Math.random() - 0.5) * shake * 16,
@@ -275,6 +286,7 @@ export class Renderer {
           s.braking,
           s.boosting,
           s.time,
+          this.reduceMotion,
         );
       }
     }

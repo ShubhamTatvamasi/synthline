@@ -241,10 +241,24 @@ export class AudioSys {
 
   private scheduleMusic(): void {
     if (!this.ctx) return;
-    while (this.nextNoteTime < this.ctx.currentTime + 0.12) {
-      this.playStep(this.step, this.nextNoteTime);
+    const now = this.ctx.currentTime;
+
+    // Timer throttling must not replay a backlog of notes in the past. Skip
+    // missed steps and realign the next note to the audio clock instead.
+    if (this.nextNoteTime < now) {
+      const missed = Math.ceil((now - this.nextNoteTime) / SIXTEENTH);
+      this.nextNoteTime += missed * SIXTEENTH;
+      this.step += missed;
+    }
+
+    let scheduled = 0;
+    while (this.nextNoteTime < now + 0.12 && scheduled < 8) {
+      // Keep musical time advancing while muted without allocating inaudible
+      // oscillators and noise buffers on every sixteenth note.
+      if (this.musicOn) this.playStep(this.step, this.nextNoteTime);
       this.nextNoteTime += SIXTEENTH;
       this.step++;
+      scheduled++;
     }
   }
 
@@ -402,7 +416,7 @@ export class AudioSys {
   // -----------------------------------------------------------------------
 
   private blip(freq: number, dur: number, level = 0.25, type: OscillatorType = 'square'): void {
-    if (!this.ctx || !this.sfxBus) return;
+    if (!this.sfxOn || !this.ctx || !this.sfxBus) return;
     const ctx = this.ctx;
     const t = ctx.currentTime;
     const osc = ctx.createOscillator();
@@ -426,7 +440,7 @@ export class AudioSys {
   }
 
   nearMiss(): void {
-    if (!this.ctx || !this.sfxBus) return;
+    if (!this.sfxOn || !this.ctx || !this.sfxBus) return;
     const ctx = this.ctx;
     const t = ctx.currentTime;
     const len = 0.28;
@@ -450,7 +464,7 @@ export class AudioSys {
   }
 
   crash(): void {
-    if (!this.ctx || !this.sfxBus) return;
+    if (!this.sfxOn || !this.ctx || !this.sfxBus) return;
     const ctx = this.ctx;
     const t = ctx.currentTime;
     const len = 0.34;
@@ -484,7 +498,7 @@ export class AudioSys {
   }
 
   boostEngage(): void {
-    if (!this.ctx || !this.sfxBus) return;
+    if (!this.sfxOn || !this.ctx || !this.sfxBus) return;
     const ctx = this.ctx;
     const t = ctx.currentTime;
     const osc = ctx.createOscillator();

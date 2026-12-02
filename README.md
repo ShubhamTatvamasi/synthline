@@ -28,6 +28,7 @@ total, and the gap to your previous record.
 
 | Action     | Keyboard        | Gamepad            | Touch                    |
 | ---------- | --------------- | ------------------ | ------------------------ |
+| Start / confirm | Enter / Space | A               | Menu buttons             |
 | Steer      | ← → / A D       | Left stick / d-pad | ◀ ▶ pads                 |
 | Accelerate | ↑ / W           | RT or A            | automatic                |
 | Brake      | ↓ / S           | LT                 | BRAKE button             |
@@ -49,11 +50,12 @@ touch controls respect safe-area insets.
 | Rendering      | Canvas 2D, segment-based pseudo-3D projection                          |
 | Audio          | Web Audio API, look-ahead scheduled synthwave loop plus synthesized SFX |
 | Fonts          | Orbitron and Share Tech Mono via Fontsource (self-hosted, SIL OFL)     |
-| CI/CD          | GitHub Actions to GitHub Pages, gated by `astro check`                 |
+| CI/CD          | GitHub Actions to GitHub Pages, gated by type-checks and unit tests   |
 | Share card     | Static Open Graph image plus canonical, OG, and Twitter metadata       |
 
 The page bundle is about 220 KB with fonts, and the game code gzips to roughly
-18 KB. Draw distance adapts at runtime on slower devices. Device pixel ratio is
+18 KB. Simulation uses fixed 60 Hz steps with bounded catch-up, and draw
+distance adapts at runtime on slower devices. Device pixel ratio is
 capped at 2 to keep mobile GPUs happy. With `prefers-reduced-motion` set, screen
 shake, star twinkle, and speed lines are turned off.
 
@@ -63,11 +65,12 @@ shake, star twinkle, and speed lines are turned off.
 npm install
 npm run dev        # http://localhost:4321/synthline/
 npm run check      # type-check with astro check
+npm test           # unit and regression tests
 npm run build      # static build into dist/
 npm run preview    # serve the production build
 ```
 
-Node 20 or newer (22 and 24 are both fine).
+Node 22.23.4 or newer (Node 24 recommended, and used in CI).
 
 ### Project layout
 
@@ -76,25 +79,29 @@ src/
 ├── components/Game.svelte   # UI island: HUD, menus, touch controls, canvas host
 ├── game/
 │   ├── engine.ts            # state machine, physics, laps, traffic AI, ghost
+│   ├── loop.ts              # fixed-step simulation with bounded catch-up
 │   ├── render.ts            # pseudo-3D renderer (sky, road, sprites, player)
 │   ├── track.ts             # deterministic track, scenery, traffic spawns
+│   ├── traffic.ts           # testable player-avoidance steering
 │   ├── sprites.ts           # procedural art: cars, palms, pylons, sun, mountains
 │   ├── audio.ts             # engine and wind synthesis, music scheduler, SFX
 │   ├── input.ts             # keyboard, gamepad, and virtual touch input
+│   ├── storage.ts           # validated records, ghosts, and option persistence
 │   ├── config.ts            # tuning constants and palette
 │   ├── types.ts             # shared types
 │   └── util.ts              # math and formatting helpers
 ├── layouts/Layout.astro     # document head, fonts, global styles
 └── pages/index.astro        # the single game page
+tests/                       # Node-based unit and regression tests
 ```
 
 The running game is exposed as `window.__synthline` for debugging.
 
 ## Deploying to GitHub Pages
 
-`.github/workflows/deploy.yml` type-checks the project on every push, then
-builds and publishes the site. The build job will not run unless the check
-passes.
+`.github/workflows/deploy.yml` type-checks the project and runs the unit tests
+on every push, then builds and publishes the site. The build job will not run
+unless both checks pass.
 
 **One-time setup**
 

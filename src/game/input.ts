@@ -31,6 +31,14 @@ const PREVENT = new Set([
   'Space',
 ]);
 
+const INTERACTIVE_SELECTOR =
+  'button, a[href], input, select, textarea, [contenteditable="true"], [role="button"]';
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  const element = target as (EventTarget & { closest?: (selector: string) => Element | null }) | null;
+  return element?.closest?.(INTERACTIVE_SELECTOR) != null;
+}
+
 export interface InputHooks {
   onPause?: () => void;
   onRestart?: () => void;
@@ -59,6 +67,7 @@ export class Input {
 
   private hooks: InputHooks = {};
   private padPauseWas = false;
+  private padConfirmWas = false;
 
   attach(hooks: InputHooks): void {
     this.hooks = hooks;
@@ -71,6 +80,10 @@ export class Input {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onBlur);
+    this.keys.clear();
+    this.clearVirtuals();
+    this.padPauseWas = false;
+    this.padConfirmWas = false;
   }
 
   setVirtual(key: VirtualKey, down: boolean): void {
@@ -87,9 +100,13 @@ export class Input {
   };
 
   private onKeyDown = (e: KeyboardEvent): void => {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+    // Preserve native Enter/Space activation and arrow-key scrolling on UI
+    // controls. Escape/P remain available as an explicit pause/resume shortcut.
+    if (isInteractiveTarget(e.target) && e.code !== 'Escape' && e.code !== 'KeyP') return;
     if (PREVENT.has(e.code)) e.preventDefault();
     const mapped = KEY_MAP[e.code];
-    if (mapped) this.keys.add(mapped);
+    if (mapped) this.keys.add(e.code);
     if (e.repeat) return;
     if (e.code === 'Escape' || e.code === 'KeyP') this.hooks.onPause?.();
     if (e.code === 'KeyR') this.hooks.onRestart?.();
@@ -98,9 +115,15 @@ export class Input {
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
-    const mapped = KEY_MAP[e.code];
-    if (mapped) this.keys.delete(mapped);
+    if (KEY_MAP[e.code]) this.keys.delete(e.code);
   };
+
+  private isDown(action: VirtualKey): boolean {
+    for (const [code, mapped] of Object.entries(KEY_MAP)) {
+      if (mapped === action && this.keys.has(code)) return true;
+    }
+    return false;
+  }
 
   /** Merge keyboard + touch + gamepad into one state. Call once per frame. */
   poll(): PolledInput {
@@ -109,13 +132,16 @@ export class Input {
     let brake = false;
     let boost = false;
 
-    if (this.keys.has('left') || this.virtual.left) steer -= 1;
-    if (this.keys.has('right') || this.virtual.right) steer += 1;
-    accel = this.keys.has('accel') || this.virtual.accel;
-    brake = this.keys.has('brake') || this.virtual.brake;
-    boost = this.keys.has('boost') || this.virtual.boost;
+    if (this.isDown('left') || this.virtual.left) steer -= 1;
+    if (this.isDown('right') || this.virtual.right) steer += 1;
+    accel = this.isDown('accel') || this.virtual.accel;
+    brake = this.isDown('brake') || this.virtual.brake;
+    boost = this.isDown('boost') || this.virtual.boost;
 
-    // Gamepad
+    // Gamepad. Aggregate buttons across pads so a second idle controller
+    // cannot retrigger an edge started by the first one.
+    let padPause = false;
+    let padConfirm = false;
     if (typeof navigator !== 'undefined' && navigator.getGamepads) {
       const pads = navigator.getGamepads();
       for (const pad of pads) {
@@ -127,11 +153,14 @@ export class Input {
         if (pad.buttons[7]?.pressed || pad.buttons[0]?.pressed) accel = true; // RT / A
         if (pad.buttons[6]?.pressed) brake = true; // LT
         if (pad.buttons[1]?.pressed || pad.buttons[2]?.pressed) boost = true; // B / X
-        const pause = pad.buttons[9]?.pressed ?? false; // Start
-        if (pause && !this.padPauseWas) this.hooks.onPause?.();
-        this.padPauseWas = pause;
+        padConfirm ||= pad.buttons[0]?.pressed ?? false; // A
+        padPause ||= pad.buttons[9]?.pressed ?? false; // Start
       }
     }
+    if (padPause && !this.padPauseWas) this.hooks.onPause?.();
+    if (padConfirm && !this.padConfirmWas) this.hooks.onConfirm?.();
+    this.padPauseWas = padPause;
+    this.padConfirmWas = padConfirm;
 
     // Touch devices auto-accelerate — arcade style
     if (this.touchMode) accel = true;
